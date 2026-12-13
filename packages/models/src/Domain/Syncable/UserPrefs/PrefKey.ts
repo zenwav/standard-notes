@@ -42,9 +42,12 @@ export enum PrefKey {
   ComponentPreferences = 'componentPreferences',
   ActiveComponents = 'activeComponents',
   AlwaysShowSuperToolbar = 'alwaysShowSuperToolbar',
+  ShowScrollToBottomButton = 'showScrollToBottomButton',
   AddImportsToTag = 'addImportsToTag',
   AlwaysCreateNewTagForImports = 'alwaysCreateNewTagForImports',
   ExistingTagForImports = 'existingTagForImports',
+  RestoreEditorPosition = 'restoreEditorPosition',
+  RestoreEditorPositionEnabledAt = 'restoreEditorPositionEnabledAt',
   DEPRECATED_ActiveThemes = 'activeThemes',
   DEPRECATED_UseSystemColorScheme = 'useSystemColorScheme',
   DEPRECATED_UseTranslucentUI = 'useTranslucentUI',
@@ -99,8 +102,11 @@ export type PrefValue = {
   [PrefKey.ComponentPreferences]: AllComponentPreferences
   [PrefKey.ActiveComponents]: string[]
   [PrefKey.AlwaysShowSuperToolbar]: boolean
+  [PrefKey.ShowScrollToBottomButton]: boolean
   [PrefKey.AddImportsToTag]: boolean
   [PrefKey.AlwaysCreateNewTagForImports]: boolean
   [PrefKey.ExistingTagForImports]: string | undefined
   [PrefKey.SuperNoteImageAlignment]: 'left' | 'center' | 'right'
+  [PrefKey.RestoreEditorPosition]: boolean
+  [PrefKey.RestoreEditorPositionEnabledAt]: number | undefined
 }

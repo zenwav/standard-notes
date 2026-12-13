@@ -1,4 +1,5 @@
 import {
+  CaretRestoration,
   ComponentViewerInterface,
   ComponentViewerError,
   FeatureStatus,
@@ -43,6 +44,8 @@ import {
   ComponentPreferencesEntry,
   UIFeature,
   ComponentInterface,
+  ItemContentsEqual,
+  ComponentScrollState,
 } from '@standardnotes/models'
 import { environmentToString, platformToString } from '@Lib/Application/Platforms'
 import {
@@ -85,6 +88,12 @@ export class ComponentViewer implements ComponentViewerInterface {
   private removeItemObserver: () => void
   public identifier = nonSecureRandomIdentifier()
   private actionObservers: ActionObserver[] = []
+  private caretOffset?: number
+  private lastContextItem?: DecryptedItemInterface
+  private caretRestoration: () => CaretRestoration | undefined = () => undefined
+  private scrollStateObservers: ((state: ComponentScrollState) => void)[] = []
+  private scrollState?: ComponentScrollState
+  private handlesScrollToEndShortcut: () => boolean = () => false
 
   private removeFeaturesObserver: () => void
   private eventObservers: ComponentEventObserver[] = []
@@ -179,6 +188,7 @@ export class ComponentViewer implements ComponentViewerInterface {
 
     this.eventObservers.length = 0
     this.actionObservers.length = 0
+    this.scrollStateObservers.length = 0
 
     this.removeFeaturesObserver()
     ;(this.removeFeaturesObserver as unknown) = undefined
@@ -209,6 +219,40 @@ export class ComponentViewer implements ComponentViewerInterface {
     return () => {
       removeFromArray(thislessChangeObservers, observer)
     }
+  }
+
+  public getCaretOffset(): number | undefined {
+    return this.caretOffset
+  }
+
+  public setCaretRestoration(restoration: () => CaretRestoration | undefined): void {
+    this.caretRestoration = restoration
+  }
+
+  /**
+   * Only components that support scrolling to the end report their scroll state,
+   * so observers are not called for components that don't.
+   */
+  public addScrollStateObserver(observer: (state: ComponentScrollState) => void): () => void {
+    this.scrollStateObservers.push(observer)
+
+    if (this.scrollState) {
+      observer(this.scrollState)
+    }
+
+    const thislessScrollStateObservers = this.scrollStateObservers
+    return () => {
+      removeFromArray(thislessScrollStateObservers, observer)
+    }
+  }
+
+  /** Evaluated when the component registers, so availability changes before then are picked up */
+  public setHandlesScrollToEndShortcut(handles: () => boolean): void {
+    this.handlesScrollToEndShortcut = handles
+  }
+
+  public requestScrollToEnd(options: { moveCaret: boolean }): void {
+    this.sendMessage({ action: ComponentAction.ScrollToEnd, data: { moveCaret: options.moveCaret } }, false)
   }
 
   public setReadonly(readonly: boolean): void {
@@ -317,9 +361,16 @@ export class ComponentViewer implements ComponentViewerInterface {
       }
 
       const matchingItem = nondeletedItems.find((item) => item.uuid === optionsItem.uuid)
-      if (matchingItem) {
-        this.sendContextItemThroughBridge(matchingItem, source)
+      if (!matchingItem) {
+        return
       }
+
+      if (this.isCaretOnlyChange(matchingItem)) {
+        this.lastContextItem = matchingItem
+        return
+      }
+
+      this.sendContextItemThroughBridge(matchingItem, source)
     }
   }
 
@@ -340,7 +391,24 @@ export class ComponentViewer implements ComponentViewerInterface {
     )
   }
 
+  private isCaretOnlyChange(item: DecryptedItemInterface): boolean {
+    const previous = this.lastContextItem
+
+    if (!previous || !isNote(previous) || !isNote(item)) {
+      return false
+    }
+
+    if (previous.lastCaretOffset === item.lastCaretOffset && previous.lastCaretAt === item.lastCaretAt) {
+      return false
+    }
+
+    const caretKeys: (keyof NoteContent)[] = ['lastCaretOffset', 'lastCaretAt']
+    return ItemContentsEqual(previous.content, item.content, caretKeys, [])
+  }
+
   private sendContextItemThroughBridge(item: DecryptedItemInterface, source?: PayloadEmitSource): void {
+    this.lastContextItem = item
+
     const requiredContextPermissions = [
       {
         name: ComponentAction.StreamContextItem,
@@ -538,6 +606,8 @@ export class ComponentViewer implements ComponentViewerInterface {
         environment: environmentToString(this.config.environment),
         platform: platformToString(this.config.platform),
         activeThemeUrls: this.config.componentManagerFunctions.urlsForActiveThemes(),
+        ...this.getCaretRestorationData(),
+        handlesScrollToEndShortcut: this.handlesScrollToEndShortcut(),
       },
     })
 
@@ -590,6 +660,8 @@ export class ComponentViewer implements ComponentViewerInterface {
       [ComponentAction.CreateItem]: this.handleCreateItemsMessage.bind(this),
       [ComponentAction.SaveItems]: this.handleSaveItemsMessage.bind(this),
       [ComponentAction.SetSize]: this.handleSetSizeEvent.bind(this),
+      [ComponentAction.CaretOffset]: this.handleCaretOffsetMessage.bind(this),
+      [ComponentAction.ScrollState]: this.handleScrollStateMessage.bind(this),
     }
 
     const handler = messageHandlers[message.action]
@@ -597,6 +669,44 @@ export class ComponentViewer implements ComponentViewerInterface {
 
     for (const observer of this.actionObservers) {
       observer(message.action, message.data)
+    }
+  }
+
+  private getCaretRestorationData(): MessageData {
+    const restoration = this.caretRestoration()
+
+    if (!restoration) {
+      return {}
+    }
+
+    return {
+      restoreCaret: true,
+      caretOffset: restoration.type === 'offset' ? restoration.offset : undefined,
+    }
+  }
+
+  private handleCaretOffsetMessage(message: ComponentMessage): void {
+    if (!this.caretRestoration()) {
+      return
+    }
+
+    const { caretOffset } = message.data
+
+    if (typeof caretOffset === 'number') {
+      this.caretOffset = caretOffset
+    }
+  }
+
+  private handleScrollStateMessage(message: ComponentMessage): void {
+    const { canScroll, isAtBottom, bottomInset } = message.data
+    if (typeof canScroll !== 'boolean' || typeof isAtBottom !== 'boolean') {
+      return
+    }
+
+    this.scrollState = { canScroll, isAtBottom, bottomInset: typeof bottomInset === 'number' ? bottomInset : 0 }
+
+    for (const observer of this.scrollStateObservers) {
+      observer(this.scrollState)
     }
   }
 

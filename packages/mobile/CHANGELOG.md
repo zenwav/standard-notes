@@ -3,6 +3,18 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [3.59.7](https://github.com/standardnotes/app/compare/@standardnotes/mobile@3.59.6...@standardnotes/mobile@3.59.7) (2026-12-05)
+
+**Note:** Version bump only for package @standardnotes/mobile
+
+## [3.59.6](https://github.com/standardnotes/app/compare/@standardnotes/mobile@3.59.5...@standardnotes/mobile@3.59.6) (2026-12-04)
+
+**Note:** Version bump only for package @standardnotes/mobile
+
+## [3.59.5](https://github.com/standardnotes/app/compare/@standardnotes/mobile@3.59.4...@standardnotes/mobile@3.59.5) (2026-12-04)
+
+**Note:** Version bump only for package @standardnotes/mobile
+
 ## [3.59.4](https://github.com/standardnotes/app/compare/@standardnotes/mobile@3.59.3...@standardnotes/mobile@3.59.4) (2026-11-30)
 
 **Note:** Version bump only for package @standardnotes/mobile

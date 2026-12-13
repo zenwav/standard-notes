@@ -9,12 +9,14 @@ import { StringDeleteLockedAttempt, StringDeleteNote, StringDeletePlaceholderAtt
 import { log, LoggingDomain } from '@/Logging'
 import { debounce, isDesktopApplication, isMobileScreen } from '@/Utils'
 import { c } from 'ttag'
+import { NativeFeatureIdentifier } from '@standardnotes/features'
 import { classNames, compareArrayReferences, pluralize } from '@standardnotes/utils'
 import {
   ApplicationEvent,
   ComponentArea,
   ComponentInterface,
   UIFeature,
+  CaretRestoration,
   ComponentViewerInterface,
   ContentType,
   EditorLineWidth,
@@ -29,6 +31,7 @@ import {
   SNNote,
   VaultUserServiceEvent,
   LocalPrefKey,
+  WebAppEvent,
 } from '@standardnotes/snjs'
 import { confirmDialog, DELETE_NOTE_KEYBOARD_COMMAND, KeyboardKey } from '@standardnotes/ui-services'
 import { ChangeEventHandler, createRef, FocusEvent, KeyboardEventHandler, RefObject } from 'react'
@@ -56,10 +59,30 @@ import ModalOverlay from '../Modal/ModalOverlay'
 import NoteConflictResolutionModal from './NoteConflictResolutionModal/NoteConflictResolutionModal'
 import Icon from '../Icon/Icon'
 import { EditorContentWithSafeAreaPadding } from './EditorContentWithSafeAreaPadding'
+import type { LexicalEditor } from 'lexical'
+import { restoreSuperEditorCaret } from './EditorPosition/restoreSuperEditorCaret'
+import { getSuperEditorCaretOffset } from './EditorPosition/superCaretOffset'
+import { isRestoreEditorPositionEnabled, shouldRestoreCaret } from './EditorPosition/shouldRestoreCaret'
+import {
+  ComponentScrollToBottomController,
+  NoteScrollToBottomController,
+} from './ScrollToBottom/NoteScrollToBottomController'
+import { createPlainScrollableEditor, createSuperScrollableEditor } from './ScrollToBottom/scrollableEditors'
+import type { ScrollableEditor } from './ScrollToBottom/types'
 
 function sortAlphabetically(array: ComponentInterface[]): ComponentInterface[] {
   return array.sort((a, b) => (a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1))
 }
+
+type CaretReaderOwner = 'plain' | 'super' | 'component'
+
+const BundledEditorsWithCaretRestore = new Set<string>([
+  NativeFeatureIdentifier.TYPES.DeprecatedCodeEditor,
+  NativeFeatureIdentifier.TYPES.DeprecatedMarkdownProEditor,
+  NativeFeatureIdentifier.TYPES.DeprecatedMarkdownBasicEditor,
+  NativeFeatureIdentifier.TYPES.DeprecatedMarkdownMathEditor,
+  NativeFeatureIdentifier.TYPES.DeprecatedMarkdownMinimistEditor,
+])
 
 type State = {
   availableStackComponents: ComponentInterface[]
@@ -88,6 +111,8 @@ type State = {
 
   conflictedNotes: SNNote[]
   showConflictResolutionModal: boolean
+  scrollableEditor?: ScrollableEditor
+  scrollToBottomAvailable: boolean
 }
 
 class NoteView extends AbstractComponent<NoteViewProps, State> {
@@ -101,6 +126,7 @@ class NoteView extends AbstractComponent<NoteViewProps, State> {
   private noteViewElementRef: RefObject<HTMLDivElement>
   private editorContentRef: RefObject<HTMLDivElement>
   private plainEditorRef?: PlainEditorInterface
+  private caretReaderDisposers: Partial<Record<CaretReaderOwner, () => void>> = {}
 
   constructor(props: NoteViewProps) {
     super(props, props.application)
@@ -135,6 +161,7 @@ class NoteView extends AbstractComponent<NoteViewProps, State> {
       noteType: this.controller.item.noteType,
       conflictedNotes: [],
       showConflictResolutionModal: false,
+      scrollToBottomAvailable: this.application.featuresController.hasScrollToBottom,
     }
 
     this.noteViewElementRef = createRef<HTMLDivElement>()
@@ -142,7 +169,18 @@ class NoteView extends AbstractComponent<NoteViewProps, State> {
   }
 
   override deinit() {
+    if (
+      this.application.featuresController.hasRestoreEditorPosition &&
+      isRestoreEditorPositionEnabled(this.application.preferences) &&
+      this.application.itemControllerGroup.activeItemViewController === this.controller
+    ) {
+      void this.controller.persistCaret().catch(console.error)
+    }
     super.deinit()
+    for (const dispose of Object.values(this.caretReaderDisposers)) {
+      dispose()
+    }
+    this.caretReaderDisposers = {}
     ;(this.controller as unknown) = undefined
 
     for (let i = 0; i < this.#observers.length; i++) {
@@ -225,6 +263,14 @@ class NoteView extends AbstractComponent<NoteViewProps, State> {
       }),
     )
 
+    this.#observers.push(
+      this.application.addWebEventObserver((event) => {
+        if (event === WebAppEvent.WindowDidBlur) {
+          void this.controller.persistCaret().catch(console.error)
+        }
+      }),
+    )
+
     this.autorun(() => {
       const syncStatus = this.controller.syncStatus
 
@@ -237,6 +283,7 @@ class NoteView extends AbstractComponent<NoteViewProps, State> {
         saveError: syncStatus?.type === 'error',
         syncTakingTooLong: false,
         focusModeEnabled: isFocusModeEnabled,
+        scrollToBottomAvailable: this.application.featuresController.hasScrollToBottom,
       })
 
       if (!isFocusModeEnabled && didFocusModeChange) {
@@ -265,6 +312,38 @@ class NoteView extends AbstractComponent<NoteViewProps, State> {
 
   setPlainEditorRef = (ref: PlainEditorInterface | null) => {
     this.plainEditorRef = ref || undefined
+    this.setCaretReader('plain', ref ? () => ref.getCaretOffset() : undefined)
+    this.setScrollableEditor(ref ? createPlainScrollableEditor(ref) : null)
+  }
+
+  setSuperEditorRef = (editor: LexicalEditor | null) => {
+    this.setCaretReader('super', editor ? () => getSuperEditorCaretOffset(editor) : undefined)
+    this.setScrollableEditor(editor ? createSuperScrollableEditor(editor) : null)
+
+    if (editor && !this.controller.isTemplateNote && this.application.featuresController.hasRestoreEditorPosition) {
+      restoreSuperEditorCaret(editor, this.controller.item, this.application.preferences)
+    }
+  }
+
+  private setCaretReader(owner: CaretReaderOwner, reader: (() => number | undefined) | undefined) {
+    this.caretReaderDisposers[owner]?.()
+    delete this.caretReaderDisposers[owner]
+
+    if (reader) {
+      const { featuresController, vaults, vaultUsers } = this.application
+      this.caretReaderDisposers[owner] = this.controller.registerCaretReader(reader, (note) => {
+        if (!featuresController.hasRestoreEditorPosition) {
+          return false
+        }
+
+        const vault = vaults.getItemVault(note)
+        return !vault || !vaultUsers.isCurrentUserReadonlyVaultMember(vault)
+      })
+    }
+  }
+
+  private setScrollableEditor(editor: ScrollableEditor | null) {
+    this.setState({ scrollableEditor: editor ?? undefined })
   }
 
   override componentDidUpdate(_prevProps: NoteViewProps, prevState: State): void {
@@ -475,7 +554,34 @@ class NoteView extends AbstractComponent<NoteViewProps, State> {
       throw Error('Cannot create component viewer for undefined component')
     }
     const viewer = this.application.componentManager.createComponentViewer(component, { uuid: this.note.uuid })
+    viewer.setCaretRestoration(() => this.getCaretRestoration())
+    this.setCaretReader('component', () => viewer.getCaretOffset())
+    viewer.setHandlesScrollToEndShortcut(() => this.application.featuresController.hasScrollToBottom)
     return viewer
+  }
+
+  private getCaretRestoration(): CaretRestoration | undefined {
+    const { featuresController, preferences } = this.application
+    const note = this.note
+
+    if (
+      this.controller.isTemplateNote ||
+      !featuresController.hasRestoreEditorPosition ||
+      !isRestoreEditorPositionEnabled(preferences)
+    ) {
+      return undefined
+    }
+
+    return shouldRestoreCaret(note, preferences) ? { type: 'offset', offset: note.lastCaretOffset } : { type: 'focus' }
+  }
+
+  private shouldFocusComponentEditorOnLoad = (): boolean => {
+    const feature = this.state.editorComponentViewer?.getComponentOrFeatureItem()
+    return (
+      !!feature?.isNativeFeature &&
+      BundledEditorsWithCaretRestore.has(feature.featureIdentifier) &&
+      this.getCaretRestoration() !== undefined
+    )
   }
 
   public editorComponentViewerRequestsReload = async (
@@ -834,6 +940,9 @@ class NoteView extends AbstractComponent<NoteViewProps, State> {
         ? 'component'
         : 'plain'
 
+    const canMoveCaret =
+      !this.state.noteLocked && !this.state.readonly && !this.application.isNativeMobileWeb() && !isMobileScreen()
+
     const shouldShowConflictsButton = this.state.conflictedNotes.length > 0 && !this.state.readonly
 
     return (
@@ -971,6 +1080,7 @@ class NoteView extends AbstractComponent<NoteViewProps, State> {
                 key={this.state.editorComponentViewer.identifier}
                 componentViewer={this.state.editorComponentViewer}
                 onLoad={this.onEditorComponentLoad}
+                shouldFocusOnLoad={this.shouldFocusComponentEditorOnLoad}
                 requestReload={this.editorComponentViewerRequestsReload}
                 readonly={this.state.readonly}
               />
@@ -993,6 +1103,7 @@ class NoteView extends AbstractComponent<NoteViewProps, State> {
             <div className={classNames('blocks-editor w-full flex-grow overflow-hidden')}>
               <SuperEditor
                 key={this.note.uuid}
+                ref={this.setSuperEditorRef}
                 application={this.application}
                 linkingController={this.application.linkingController}
                 filesController={this.application.filesController}
@@ -1004,6 +1115,16 @@ class NoteView extends AbstractComponent<NoteViewProps, State> {
               />
             </div>
           )}
+
+          {this.state.scrollToBottomAvailable &&
+            (editorMode === 'component' && this.state.editorComponentViewer ? (
+              <ComponentScrollToBottomController
+                componentViewer={this.state.editorComponentViewer}
+                moveCaret={canMoveCaret}
+              />
+            ) : (
+              <NoteScrollToBottomController editor={this.state.scrollableEditor} moveCaret={canMoveCaret} />
+            ))}
         </EditorContentWithSafeAreaPadding>
 
         <div id="editor-pane-component-stack">
